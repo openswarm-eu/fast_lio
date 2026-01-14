@@ -84,6 +84,7 @@ condition_variable sig_buffer;
 string root_dir = ROOT_DIR;
 string map_file_path, lid_topic, imu_topic;
 string baselink_frame, odom_frame;
+bool odomFrameAsChild;
 
 double res_mean_last = 0.05, total_residual = 0.0;
 double last_timestamp_lidar = 0, last_timestamp_imu = -1.0;
@@ -617,7 +618,11 @@ void publish_odometry(const ros::Publisher & pubOdomAftMapped)
     q.setY(odomAftMapped.pose.pose.orientation.y);
     q.setZ(odomAftMapped.pose.pose.orientation.z);
     transform.setRotation( q );
-    br.sendTransform( tf::StampedTransform( transform, odomAftMapped.header.stamp, odom_frame, baselink_frame) );
+
+    if(odomFrameAsChild)
+        br.sendTransform( tf::StampedTransform( transform.inverse(), odomAftMapped.header.stamp, baselink_frame, odom_frame) );
+    else
+        br.sendTransform( tf::StampedTransform( transform, odomAftMapped.header.stamp, odom_frame, baselink_frame) );
 }
 
 void publish_path(const ros::Publisher pubPath)
@@ -771,6 +776,7 @@ int main(int argc, char** argv)
     nh.param<double>("common/time_offset_lidar_to_imu", time_diff_lidar_to_imu, 0.0);
     nh.param<string>("common/baselinkFrame", baselink_frame, "base_link");
     nh.param<string>("common/odometryFrame", odom_frame, "odom");
+    nh.param<bool>("common/odomFrameAsChild", odomFrameAsChild, false);
     nh.param<double>("filter_size_corner",filter_size_corner_min,0.5);
     nh.param<double>("filter_size_surf",filter_size_surf_min,0.5);
     nh.param<double>("filter_size_map",filter_size_map_min,0.5);
