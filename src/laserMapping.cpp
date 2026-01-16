@@ -85,6 +85,7 @@ string root_dir = ROOT_DIR;
 string map_file_path, lid_topic, imu_topic;
 string baselink_frame, odom_frame;
 bool odomFrameAsChild;
+bool useImuHeadingInitialization;
 
 double res_mean_last = 0.05, total_residual = 0.0;
 double last_timestamp_lidar = 0, last_timestamp_imu = -1.0;
@@ -777,6 +778,7 @@ int main(int argc, char** argv)
     nh.param<string>("common/baselinkFrame", baselink_frame, "base_link");
     nh.param<string>("common/odometryFrame", odom_frame, "odom");
     nh.param<bool>("common/odomFrameAsChild", odomFrameAsChild, false);
+    nh.param<bool>("common/useImuHeadingInitialization", useImuHeadingInitialization, false);
     nh.param<double>("filter_size_corner",filter_size_corner_min,0.5);
     nh.param<double>("filter_size_surf",filter_size_surf_min,0.5);
     nh.param<double>("filter_size_map",filter_size_map_min,0.5);
@@ -832,6 +834,7 @@ int main(int argc, char** argv)
     p_imu->set_gyr_bias_cov(V3D(b_gyr_cov, b_gyr_cov, b_gyr_cov));
     p_imu->set_acc_bias_cov(V3D(b_acc_cov, b_acc_cov, b_acc_cov));
     p_imu->lidar_type = lidar_type;
+    p_imu->useImuHeadingInitialization = useImuHeadingInitialization;
     double epsi[23] = {0.001};
     fill(epsi, epsi+23, 0.001);
     kf.init_dyn_share(get_f, df_dx, df_dw, h_share_model, NUM_MAX_ITERATIONS, epsi);

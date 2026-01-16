@@ -61,6 +61,7 @@ class ImuProcess
   V3D cov_bias_acc;
   double first_lidar_time;
   int lidar_type;
+  bool useImuHeadingInitialization;
 
  private:
   void IMU_init(const MeasureGroup &meas, esekfom::esekf<state_ikfom, 12, input_ikfom> &kf_state, int &N);
@@ -195,6 +196,25 @@ void ImuProcess::IMU_init(const MeasureGroup &meas, esekfom::esekf<state_ikfom, 
   state_ikfom init_state = kf_state.get_x();
   init_state.grav = S2(- mean_acc / mean_acc.norm() * G_m_s2);
   
+  if (useImuHeadingInitialization) {
+    // yaw from IMU orientation
+    static bool yaw_initialized = false;
+    static double init_yaw = 0.0;
+
+    if (!yaw_initialized)
+    {
+        const auto &q = meas.imu.front()->orientation;
+        Eigen::Quaterniond q_imu(q.w, q.x, q.y, q.z);
+        Eigen::Matrix3d R_imu = q_imu.toRotationMatrix();
+
+        init_yaw = atan2(R_imu(1,0), R_imu(0,0)); // ENU yaw
+        yaw_initialized = true;
+    }
+
+    Eigen::AngleAxisd yaw_rot(init_yaw, Eigen::Vector3d::UnitZ());
+    init_state.rot = SO3(yaw_rot.toRotationMatrix());
+  }
+
   //state_inout.rot = Eye3d; // Exp(mean_acc.cross(V3D(0, 0, -1 / scale_gravity)));
   init_state.bg  = mean_gyr;
   init_state.offset_T_L_I = Lidar_T_wrt_IMU;
