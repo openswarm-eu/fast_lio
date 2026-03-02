@@ -83,6 +83,8 @@ class ImuProcess
   int    init_iter_num = 1;
   bool   b_first_frame_ = true;
   bool   imu_need_init_ = true;
+  bool   imu_heading_initialized_ = false;
+  double imu_init_yaw_ = 0.0;
 };
 
 ImuProcess::ImuProcess()
@@ -115,6 +117,8 @@ void ImuProcess::Reset()
   init_iter_num     = 1;
   v_imu_.clear();
   IMUpose.clear();
+  imu_heading_initialized_ = false;
+  imu_init_yaw_ = 0.0;
   last_imu_.reset(new sensor_msgs::Imu());
   cur_pcl_un_.reset(new PointCloudXYZI());
 }
@@ -198,21 +202,49 @@ void ImuProcess::IMU_init(const MeasureGroup &meas, esekfom::esekf<state_ikfom, 
   
   if (useImuHeadingInitialization) {
     // yaw from IMU orientation
-    static bool yaw_initialized = false;
-    static double init_yaw = 0.0;
-
-    if (!yaw_initialized)
+    if (!imu_heading_initialized_)
     {
-        const auto &q = meas.imu.front()->orientation;
-        Eigen::Quaterniond q_imu(q.w, q.x, q.y, q.z);
-        Eigen::Matrix3d R_imu = q_imu.toRotationMatrix();
+        constexpr double kMinQuaternionNorm = 1e-6;
+        double yaw_sin_sum = 0.0;
+        double yaw_cos_sum = 0.0;
+        int valid_orientation_count = 0;
 
-        init_yaw = atan2(R_imu(1,0), R_imu(0,0)); // ENU yaw
-        yaw_initialized = true;
+        for (const auto &imu : meas.imu)
+        {
+          const auto &q = imu->orientation;
+          Eigen::Quaterniond q_imu(q.w, q.x, q.y, q.z);
+          const bool finite_coeffs = q_imu.coeffs().allFinite();
+          const double q_norm = q_imu.norm();
+
+          if (!finite_coeffs || q_norm <= kMinQuaternionNorm)
+          {
+            continue;
+          }
+
+          q_imu.normalize();
+          const Eigen::Matrix3d R_imu = q_imu.toRotationMatrix();
+          const double yaw = atan2(R_imu(1,0), R_imu(0,0)); // ENU yaw
+          yaw_sin_sum += sin(yaw);
+          yaw_cos_sum += cos(yaw);
+          valid_orientation_count++;
+        }
+
+        if (valid_orientation_count > 0)
+        {
+          imu_init_yaw_ = atan2(yaw_sin_sum, yaw_cos_sum);
+          imu_heading_initialized_ = true;
+        }
+        else
+        {
+          ROS_WARN_THROTTLE(1.0, "No valid IMU orientation quaternion for heading initialization; skipping yaw init for this cycle.");
+        }
     }
 
-    Eigen::AngleAxisd yaw_rot(init_yaw, Eigen::Vector3d::UnitZ());
-    init_state.rot = SO3(yaw_rot.toRotationMatrix());
+    if (imu_heading_initialized_)
+    {
+      Eigen::AngleAxisd yaw_rot(imu_init_yaw_, Eigen::Vector3d::UnitZ());
+      init_state.rot = SO3(yaw_rot.toRotationMatrix());
+    }
   }
 
   //state_inout.rot = Eye3d; // Exp(mean_acc.cross(V3D(0, 0, -1 / scale_gravity)));
