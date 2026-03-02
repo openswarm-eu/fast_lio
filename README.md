@@ -1,3 +1,54 @@
+# Ingeniarius updates
+
+## Global Map Publisher (`/global_map`)
+
+  This package now supports publishing a **global map** as `sensor_msgs/PointCloud2` on:
+
+  - `/global_map`
+
+  The feature is optional and disabled by default.
+
+  ### How it works
+
+  When enabled, FAST-LIO:
+
+  1. Creates keyframes from the current world-frame cloud.
+  2. Adds a keyframe only if the UAV moved more than the configured keyframe distance.
+  3. Downsamples each keyframe cloud with a voxel filter.
+  4. Builds the published global map by aggregating keyframes inside a configurable radius around the current pose.
+  5. Publishes the result at a configurable rate (latched publisher).
+
+  ### Parameters
+
+  Add these under `publish:` in your config YAML:
+
+  ```yaml
+  publish:
+    global_map_en: false
+    global_map_visualization_radius: 1000.0
+    global_map_visualization_keyframe_density: 2.0
+    global_map_visualization_cloud_density: 0.2
+    global_map_publish_rate: 1.0 
+```
+  ### Parameter meaning
+
+  - global_map_en
+    Enable/disable global map publishing.
+  - global_map_visualization_radius (meters)
+    Radius around current pose used to select keyframes for visualization.
+    If <= 0, radius filtering is disabled (all keyframes may be used).
+  - global_map_visualization_keyframe_density (meters)
+    Minimum traveled distance required to add a new keyframe.
+  - global_map_visualization_cloud_density (meters)
+    Voxel leaf size used to downsample each keyframe cloud.
+  - global_map_publish_rate (Hz)
+    Publish frequency of /global_map.
+
+  ### Notes
+
+  - Existing topics (/cloud_registered, /Odometry, /path, etc.) are unchanged.
+  - The /global_map publisher is latched, so late subscribers receive the last map immediately.
+
 ## Related Works and Extended Application
 
 **SLAM:**

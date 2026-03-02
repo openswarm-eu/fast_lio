@@ -71,6 +71,12 @@ double T1[MAXN], s_plot[MAXN], s_plot2[MAXN], s_plot3[MAXN], s_plot4[MAXN], s_pl
 double match_time = 0, solve_time = 0, solve_const_H_time = 0;
 int    kdtree_size_st = 0, kdtree_size_end = 0, add_point_size = 0, kdtree_delete_counter = 0;
 bool   runtime_pos_log = false, pcd_save_en = false, time_sync_en = false, extrinsic_est_en = true, path_en = true;
+bool   global_map_en = false;
+double global_map_visualization_radius = 1000.0;
+double global_map_visualization_keyframe_density = 2.0;
+double global_map_visualization_cloud_density = 0.2;
+double global_map_publish_rate = 1.0;
+double global_map_last_pub_time = -1.0;
 /**************************/
 
 float res_last[100000] = {0.0};
@@ -112,6 +118,8 @@ PointCloudXYZI::Ptr featsFromMap(new PointCloudXYZI());
 PointCloudXYZI::Ptr feats_undistort(new PointCloudXYZI());
 PointCloudXYZI::Ptr feats_down_body(new PointCloudXYZI());
 PointCloudXYZI::Ptr feats_down_world(new PointCloudXYZI());
+vector<PointCloudXYZI::Ptr> global_map_keyframe_clouds;
+vector<PointType> global_map_keyframe_positions;
 PointCloudXYZI::Ptr normvec(new PointCloudXYZI(100000, 1));
 PointCloudXYZI::Ptr laserCloudOri(new PointCloudXYZI(100000, 1));
 PointCloudXYZI::Ptr corr_normvect(new PointCloudXYZI(100000, 1));
@@ -576,6 +584,95 @@ void publish_map(const ros::Publisher & pubLaserCloudMap)
     pubLaserCloudMap.publish(laserCloudMap);
 }
 
+inline double point_distance_sq(const PointType &a, const PointType &b)
+{
+    const double dx = static_cast<double>(a.x) - static_cast<double>(b.x);
+    const double dy = static_cast<double>(a.y) - static_cast<double>(b.y);
+    const double dz = static_cast<double>(a.z) - static_cast<double>(b.z);
+    return dx * dx + dy * dy + dz * dz;
+}
+
+bool update_global_map_keyframes()
+{
+    if (!global_map_en || feats_down_world->empty())
+    {
+        return false;
+    }
+
+    PointType current_pose;
+    current_pose.x = static_cast<float>(state_point.pos(0));
+    current_pose.y = static_cast<float>(state_point.pos(1));
+    current_pose.z = static_cast<float>(state_point.pos(2));
+    current_pose.intensity = 0.0f;
+
+    if (!global_map_keyframe_positions.empty())
+    {
+        const double keyframe_distance_sq = global_map_visualization_keyframe_density * global_map_visualization_keyframe_density;
+        if (point_distance_sq(current_pose, global_map_keyframe_positions.back()) < keyframe_distance_sq)
+        {
+            return false;
+        }
+    }
+
+    PointCloudXYZI::Ptr keyframe_cloud(new PointCloudXYZI(*feats_down_world));
+
+    if (global_map_visualization_cloud_density > 0.0)
+    {
+        pcl::VoxelGrid<PointType> down_size_filter;
+        down_size_filter.setLeafSize(
+            static_cast<float>(global_map_visualization_cloud_density),
+            static_cast<float>(global_map_visualization_cloud_density),
+            static_cast<float>(global_map_visualization_cloud_density));
+        down_size_filter.setInputCloud(keyframe_cloud);
+
+        PointCloudXYZI::Ptr keyframe_cloud_downsampled(new PointCloudXYZI());
+        down_size_filter.filter(*keyframe_cloud_downsampled);
+        keyframe_cloud = keyframe_cloud_downsampled;
+    }
+
+    global_map_keyframe_positions.push_back(current_pose);
+    global_map_keyframe_clouds.push_back(keyframe_cloud);
+    return true;
+}
+
+void publish_global_map(const ros::Publisher &pubGlobalMap)
+{
+    if (!global_map_en || global_map_keyframe_clouds.empty())
+    {
+        return;
+    }
+
+    PointType current_pose;
+    current_pose.x = static_cast<float>(state_point.pos(0));
+    current_pose.y = static_cast<float>(state_point.pos(1));
+    current_pose.z = static_cast<float>(state_point.pos(2));
+    current_pose.intensity = 0.0f;
+
+    const bool use_radius_filter = global_map_visualization_radius > 0.0;
+    const double radius_sq = global_map_visualization_radius * global_map_visualization_radius;
+
+    PointCloudXYZI::Ptr global_map_cloud(new PointCloudXYZI());
+    for (size_t i = 0; i < global_map_keyframe_clouds.size(); i++)
+    {
+        if (use_radius_filter && point_distance_sq(current_pose, global_map_keyframe_positions[i]) > radius_sq)
+        {
+            continue;
+        }
+        *global_map_cloud += *global_map_keyframe_clouds[i];
+    }
+
+    if (global_map_cloud->empty())
+    {
+        return;
+    }
+
+    sensor_msgs::PointCloud2 global_map_msg;
+    pcl::toROSMsg(*global_map_cloud, global_map_msg);
+    global_map_msg.header.stamp = ros::Time().fromSec(lidar_end_time);
+    global_map_msg.header.frame_id = odom_frame;
+    pubGlobalMap.publish(global_map_msg);
+}
+
 template<typename T>
 void set_posestamp(T & out)
 {
@@ -769,6 +866,11 @@ int main(int argc, char** argv)
     nh.param<bool>("publish/scan_publish_en",scan_pub_en, true);
     nh.param<bool>("publish/dense_publish_en",dense_pub_en, true);
     nh.param<bool>("publish/scan_bodyframe_pub_en",scan_body_pub_en, true);
+    nh.param<bool>("publish/global_map_en", global_map_en, false);
+    nh.param<double>("publish/global_map_visualization_radius", global_map_visualization_radius, 1000.0);
+    nh.param<double>("publish/global_map_visualization_keyframe_density", global_map_visualization_keyframe_density, 2.0);
+    nh.param<double>("publish/global_map_visualization_cloud_density", global_map_visualization_cloud_density, 0.2);
+    nh.param<double>("publish/global_map_publish_rate", global_map_publish_rate, 1.0);
     nh.param<int>("max_iteration",NUM_MAX_ITERATIONS,4);
     nh.param<string>("map_file_path",map_file_path,"");
     nh.param<string>("common/lid_topic",lid_topic,"/livox/lidar");
@@ -802,6 +904,27 @@ int main(int argc, char** argv)
     nh.param<int>("pcd_save/interval", pcd_save_interval, -1);
     nh.param<vector<double>>("mapping/extrinsic_T", extrinT, vector<double>());
     nh.param<vector<double>>("mapping/extrinsic_R", extrinR, vector<double>());
+
+    if (global_map_visualization_keyframe_density <= 0.0)
+    {
+        ROS_WARN("publish/global_map_visualization_keyframe_density <= 0. Using 1.0.");
+        global_map_visualization_keyframe_density = 1.0;
+    }
+    if (global_map_visualization_cloud_density <= 0.0)
+    {
+        ROS_WARN("publish/global_map_visualization_cloud_density <= 0. Using 0.1.");
+        global_map_visualization_cloud_density = 0.1;
+    }
+    if (global_map_visualization_radius < 0.0)
+    {
+        ROS_WARN("publish/global_map_visualization_radius < 0. Using 0.0 (disabled radius filter).");
+        global_map_visualization_radius = 0.0;
+    }
+    if (global_map_publish_rate <= 0.0)
+    {
+        ROS_WARN("publish/global_map_publish_rate <= 0. Using 1.0.");
+        global_map_publish_rate = 1.0;
+    }
 
     p_pre->lidar_type = lidar_type;
     cout<<"p_pre->lidar_type "<<p_pre->lidar_type<<endl;
@@ -870,6 +993,8 @@ int main(int argc, char** argv)
             ("/Odometry", 100000);
     ros::Publisher pubPath          = nh.advertise<nav_msgs::Path> 
             ("/path", 100000);
+    ros::Publisher pubGlobalMap     = nh.advertise<sensor_msgs::PointCloud2>
+            ("/global_map", 1, true);
 //------------------------------------------------------------------------------------------------------
     signal(SIGINT, SigHandle);
     ros::Rate rate(5000);
@@ -987,11 +1112,25 @@ int main(int argc, char** argv)
             t3 = omp_get_wtime();
             map_incremental();
             t5 = omp_get_wtime();
+
+            bool should_publish_global_map = false;
+            if (global_map_en)
+            {
+                update_global_map_keyframes();
+                const double global_map_publish_period = 1.0 / global_map_publish_rate;
+                if (global_map_last_pub_time < 0.0 ||
+                    (lidar_end_time - global_map_last_pub_time) >= global_map_publish_period)
+                {
+                    should_publish_global_map = true;
+                    global_map_last_pub_time = lidar_end_time;
+                }
+            }
             
             /******* Publish points *******/
             if (path_en)                         publish_path(pubPath);
             if (scan_pub_en || pcd_save_en)      publish_frame_world(pubLaserCloudFull);
             if (scan_pub_en && scan_body_pub_en) publish_frame_body(pubLaserCloudFull_body);
+            if (global_map_en && should_publish_global_map) publish_global_map(pubGlobalMap);
             // publish_effect_world(pubLaserCloudEffect);
             // publish_map(pubLaserCloudMap);
 
