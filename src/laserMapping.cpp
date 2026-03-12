@@ -38,6 +38,7 @@
 #include <thread>
 #include <fstream>
 #include <csignal>
+#include <cmath>
 #include <unistd.h>
 #include <Python.h>
 #include <so3_math.h>
@@ -53,6 +54,7 @@
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/io/pcd_io.h>
 #include <sensor_msgs/PointCloud2.h>
+#include <sensor_msgs/Range.h>
 #include <tf/transform_datatypes.h>
 #include <tf/transform_broadcaster.h>
 #include <geometry_msgs/Vector3.h>
@@ -72,11 +74,24 @@ double match_time = 0, solve_time = 0, solve_const_H_time = 0;
 int    kdtree_size_st = 0, kdtree_size_end = 0, add_point_size = 0, kdtree_delete_counter = 0;
 bool   runtime_pos_log = false, pcd_save_en = false, time_sync_en = false, extrinsic_est_en = true, path_en = true;
 bool   global_map_en = false;
+bool   altitude_fusion_en = false;
+bool   altitude_use_known_at_start = false;
+bool   altitude_calibrated = false;
 double global_map_visualization_radius = 1000.0;
 double global_map_visualization_keyframe_density = 2.0;
 double global_map_visualization_cloud_density = 0.2;
 double global_map_publish_rate = 1.0;
 double global_map_last_pub_time = -1.0;
+double altitude_known_at_start = 0.0;
+double altitude_noise_std = 0.08;
+double altitude_max_residual = 1.0;
+double altitude_timeout = 0.2;
+double altitude_sensor_to_imu_z = 0.0;
+double altitude_min_cos_tilt = 0.3;
+double altitude_latest_range = 0.0;
+double altitude_latest_stamp = -1.0;
+double altitude_range_bias = 0.0;
+double altitude_world_offset = 0.0;
 /**************************/
 
 float res_last[100000] = {0.0};
@@ -89,6 +104,7 @@ condition_variable sig_buffer;
 
 string root_dir = ROOT_DIR;
 string map_file_path, lid_topic, imu_topic;
+string altitude_topic;
 string baselink_frame, odom_frame;
 bool odomFrameAsChild;
 bool useImuHeadingInitialization;
@@ -372,6 +388,81 @@ void imu_cbk(const sensor_msgs::Imu::ConstPtr &msg_in)
     imu_buffer.push_back(msg);
     mtx_buffer.unlock();
     sig_buffer.notify_all();
+}
+
+void altitude_cbk(const sensor_msgs::Range::ConstPtr &msg_in)
+{
+    if (!std::isfinite(msg_in->range))
+    {
+        return;
+    }
+
+    if (msg_in->range < msg_in->min_range || msg_in->range > msg_in->max_range)
+    {
+        return;
+    }
+
+    altitude_latest_range = msg_in->range;
+    altitude_latest_stamp = msg_in->header.stamp.toSec();
+}
+
+bool build_altitude_measurement(state_ikfom &s, const double current_time,
+                                double &weighted_residual, double &weighted_jacobian_z)
+{
+    if (!altitude_fusion_en || altitude_latest_stamp < 0.0)
+    {
+        return false;
+    }
+
+    if (current_time - altitude_latest_stamp > altitude_timeout)
+    {
+        return false;
+    }
+
+    if (altitude_noise_std <= 1e-4)
+    {
+        return false;
+    }
+
+    V3D down_body(0.0, 0.0, -1.0);
+    V3D down_world = s.rot * down_body;
+    const double tilt_cos = -down_world(2);
+    if (tilt_cos < altitude_min_cos_tilt)
+    {
+        return false;
+    }
+
+    const double corrected_altitude = altitude_latest_range * tilt_cos + altitude_sensor_to_imu_z;
+
+    if (!altitude_calibrated)
+    {
+        if (altitude_use_known_at_start)
+        {
+            altitude_range_bias = altitude_known_at_start - corrected_altitude;
+            altitude_world_offset = s.pos(2) - altitude_known_at_start;
+        }
+        else
+        {
+            altitude_range_bias = s.pos(2) - corrected_altitude;
+            altitude_world_offset = 0.0;
+        }
+        altitude_calibrated = true;
+        ROS_INFO("Altitude fusion calibrated. range_bias=%.3f world_offset=%.3f",
+                 altitude_range_bias, altitude_world_offset);
+    }
+
+    const double altitude_absolute = corrected_altitude + altitude_range_bias;
+    const double z_meas_world = altitude_absolute + altitude_world_offset;
+    const double residual = z_meas_world - s.pos(2);
+    if (fabs(residual) > altitude_max_residual)
+    {
+        return false;
+    }
+
+    const double weight = sqrt(LASER_POINT_COV / (altitude_noise_std * altitude_noise_std));
+    weighted_residual = weight * residual;
+    weighted_jacobian_z = weight;
+    return true;
 }
 
 double lidar_mean_scantime = 0.0;
@@ -795,7 +886,7 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
             }
         }
     }
-    
+
     effct_feat_num = 0;
 
     for (int i = 0; i < feats_down_size; i++)
@@ -809,22 +900,29 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
         }
     }
 
-    if (effct_feat_num < 1)
+    double altitude_weighted_residual = 0.0;
+    double altitude_weighted_jacobian_z = 0.0;
+    const bool use_altitude_measurement = build_altitude_measurement(
+        s, lidar_end_time, altitude_weighted_residual, altitude_weighted_jacobian_z);
+    const int lidar_measurement_num = effct_feat_num;
+    const int total_measurement_num = lidar_measurement_num + (use_altitude_measurement ? 1 : 0);
+
+    if (total_measurement_num < 1)
     {
         ekfom_data.valid = false;
         ROS_WARN("No Effective Points! \n");
         return;
     }
 
-    res_mean_last = total_residual / effct_feat_num;
+    res_mean_last = lidar_measurement_num > 0 ? (total_residual / lidar_measurement_num) : 0.0;
     match_time  += omp_get_wtime() - match_start;
     double solve_start_  = omp_get_wtime();
     
     /*** Computation of Measuremnt Jacobian matrix H and measurents vector ***/
-    ekfom_data.h_x = MatrixXd::Zero(effct_feat_num, 12); //23
-    ekfom_data.h.resize(effct_feat_num);
+    ekfom_data.h_x = MatrixXd::Zero(total_measurement_num, 12); //23
+    ekfom_data.h.resize(total_measurement_num);
 
-    for (int i = 0; i < effct_feat_num; i++)
+    for (int i = 0; i < lidar_measurement_num; i++)
     {
         const PointType &laser_p  = laserCloudOri->points[i];
         V3D point_this_be(laser_p.x, laser_p.y, laser_p.z);
@@ -854,6 +952,13 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
         /*** Measuremnt: distance to the closest surface/corner ***/
         ekfom_data.h(i) = -norm_p.intensity;
     }
+
+    if (use_altitude_measurement)
+    {
+        const int altitude_row = total_measurement_num - 1;
+        ekfom_data.h_x(altitude_row, 2) = altitude_weighted_jacobian_z;
+        ekfom_data.h(altitude_row) = altitude_weighted_residual;
+    }
     solve_time += omp_get_wtime() - solve_start_;
 }
 
@@ -875,6 +980,15 @@ int main(int argc, char** argv)
     nh.param<string>("map_file_path",map_file_path,"");
     nh.param<string>("common/lid_topic",lid_topic,"/livox/lidar");
     nh.param<string>("common/imu_topic", imu_topic,"/livox/imu");
+    nh.param<bool>("common/altitude_fusion_en", altitude_fusion_en, false);
+    nh.param<string>("common/altitude_topic", altitude_topic, "/distance_sensor");
+    nh.param<bool>("common/altitude_use_known_at_start", altitude_use_known_at_start, false);
+    nh.param<double>("common/altitude_known_at_start", altitude_known_at_start, 0.0);
+    nh.param<double>("common/altitude_noise_std", altitude_noise_std, 0.08);
+    nh.param<double>("common/altitude_max_residual", altitude_max_residual, 1.0);
+    nh.param<double>("common/altitude_timeout", altitude_timeout, 0.2);
+    nh.param<double>("common/altitude_sensor_to_imu_z", altitude_sensor_to_imu_z, 0.0);
+    nh.param<double>("common/altitude_min_cos_tilt", altitude_min_cos_tilt, 0.3);
     nh.param<bool>("common/time_sync_en", time_sync_en, false);
     nh.param<double>("common/time_offset_lidar_to_imu", time_diff_lidar_to_imu, 0.0);
     nh.param<string>("common/baselinkFrame", baselink_frame, "base_link");
@@ -925,9 +1039,34 @@ int main(int argc, char** argv)
         ROS_WARN("publish/global_map_publish_rate <= 0. Using 1.0.");
         global_map_publish_rate = 1.0;
     }
+    if (altitude_noise_std <= 0.0)
+    {
+        ROS_WARN("common/altitude_noise_std <= 0. Using 0.08.");
+        altitude_noise_std = 0.08;
+    }
+    if (altitude_timeout <= 0.0)
+    {
+        ROS_WARN("common/altitude_timeout <= 0. Using 0.2.");
+        altitude_timeout = 0.2;
+    }
+    if (altitude_max_residual <= 0.0)
+    {
+        ROS_WARN("common/altitude_max_residual <= 0. Using 1.0.");
+        altitude_max_residual = 1.0;
+    }
+    if (altitude_min_cos_tilt < 0.0 || altitude_min_cos_tilt > 1.0)
+    {
+        ROS_WARN("common/altitude_min_cos_tilt out of range [0,1]. Using 0.3.");
+        altitude_min_cos_tilt = 0.3;
+    }
 
     p_pre->lidar_type = lidar_type;
     cout<<"p_pre->lidar_type "<<p_pre->lidar_type<<endl;
+    if (altitude_fusion_en)
+    {
+        ROS_INFO("Altitude fusion enabled. topic=%s, sigma=%.3f m, timeout=%.2f s, max_residual=%.2f m",
+                 altitude_topic.c_str(), altitude_noise_std, altitude_timeout, altitude_max_residual);
+    }
     
     path.header.stamp    = ros::Time::now();
     path.header.frame_id = odom_frame;
@@ -981,6 +1120,11 @@ int main(int argc, char** argv)
         nh.subscribe(lid_topic, 200000, livox_pcl_cbk) : \
         nh.subscribe(lid_topic, 200000, standard_pcl_cbk);
     ros::Subscriber sub_imu = nh.subscribe(imu_topic, 200000, imu_cbk);
+    ros::Subscriber sub_altitude;
+    if (altitude_fusion_en)
+    {
+        sub_altitude = nh.subscribe(altitude_topic, 200000, altitude_cbk);
+    }
     ros::Publisher pubLaserCloudFull = nh.advertise<sensor_msgs::PointCloud2>
             ("/cloud_registered", 100000);
     ros::Publisher pubLaserCloudFull_body = nh.advertise<sensor_msgs::PointCloud2>

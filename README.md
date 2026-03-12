@@ -49,6 +49,42 @@
   - Existing topics (/cloud_registered, /Odometry, /path, etc.) are unchanged.
   - The /global_map publisher is latched, so late subscribers receive the last map immediately.
 
+## Altitude Fusion From Distance Sensor
+
+  This package now supports fusing a downward distance sensor directly into FAST-LIO's EKF to stabilize `z` estimation in low-feature environments.
+
+  ### How it works
+
+  When enabled, FAST-LIO:
+
+  1. Subscribes to `sensor_msgs/Range`.
+  2. Compensates altitude by tilt (`range * cos(tilt)`).
+  3. Uses one extra EKF measurement residual for vertical position (`z`).
+  4. Rejects stale and large-residual measurements.
+
+  ### Parameters
+
+  Add these under `common:` in your config YAML:
+
+  ```yaml
+  common:
+    altitude_fusion_en: false
+    altitude_topic: "/distance_sensor"
+    altitude_use_known_at_start: false
+    altitude_known_at_start: 0.0
+    altitude_noise_std: 0.08
+    altitude_max_residual: 1.0
+    altitude_timeout: 0.2
+    altitude_sensor_to_imu_z: 0.0
+    altitude_min_cos_tilt: 0.3
+  ```
+
+  ### Notes
+
+  - `altitude_noise_std` controls trust in the altitude sensor (lower means stronger correction).
+  - `altitude_sensor_to_imu_z` is the vertical offset from sensor reading point to IMU origin (meters).
+  - This assumes mostly flat terrain under the drone.
+
 ## Related Works and Extended Application
 
 **SLAM:**
