@@ -55,6 +55,7 @@
 #include <pcl/io/pcd_io.h>
 #include <sensor_msgs/PointCloud2.h>
 #include <sensor_msgs/Range.h>
+#include <std_srvs/Trigger.h>
 #include <tf/transform_datatypes.h>
 #include <tf/transform_broadcaster.h>
 #include <geometry_msgs/Vector3.h>
@@ -75,6 +76,7 @@ int    kdtree_size_st = 0, kdtree_size_end = 0, add_point_size = 0, kdtree_delet
 bool   runtime_pos_log = false, pcd_save_en = false, time_sync_en = false, extrinsic_est_en = true, path_en = true;
 bool   global_map_en = false;
 bool   altitude_fusion_en = false;
+bool   altitude_runtime_enabled = false;
 bool   altitude_use_known_at_start = false;
 bool   altitude_calibrated = false;
 double global_map_visualization_radius = 1000.0;
@@ -105,6 +107,7 @@ condition_variable sig_buffer;
 string root_dir = ROOT_DIR;
 string map_file_path, lid_topic, imu_topic;
 string altitude_topic;
+string altitude_disable_service_name;
 string baselink_frame, odom_frame;
 bool odomFrameAsChild;
 bool useImuHeadingInitialization;
@@ -392,6 +395,11 @@ void imu_cbk(const sensor_msgs::Imu::ConstPtr &msg_in)
 
 void altitude_cbk(const sensor_msgs::Range::ConstPtr &msg_in)
 {
+    if (!altitude_runtime_enabled)
+    {
+        return;
+    }
+
     if (!std::isfinite(msg_in->range))
     {
         return;
@@ -406,10 +414,33 @@ void altitude_cbk(const sensor_msgs::Range::ConstPtr &msg_in)
     altitude_latest_stamp = msg_in->header.stamp.toSec();
 }
 
+bool disable_altitude_fusion_srv(std_srvs::Trigger::Request &, std_srvs::Trigger::Response &res)
+{
+    if (!altitude_fusion_en)
+    {
+        res.success = false;
+        res.message = "Altitude fusion is not enabled.";
+        return true;
+    }
+
+    if (!altitude_runtime_enabled)
+    {
+        res.success = true;
+        res.message = "Altitude fusion is already disabled.";
+        return true;
+    }
+
+    altitude_runtime_enabled = false;
+    res.success = true;
+    res.message = "Altitude fusion disabled. Distance sensor measurements are ignored.";
+    ROS_WARN("Altitude fusion disabled by service call.");
+    return true;
+}
+
 bool build_altitude_measurement(state_ikfom &s, const double current_time,
                                 double &weighted_residual, double &weighted_jacobian_z)
 {
-    if (!altitude_fusion_en || altitude_latest_stamp < 0.0)
+    if (!altitude_fusion_en || !altitude_runtime_enabled || altitude_latest_stamp < 0.0)
     {
         return false;
     }
@@ -982,6 +1013,7 @@ int main(int argc, char** argv)
     nh.param<string>("common/imu_topic", imu_topic,"/livox/imu");
     nh.param<bool>("common/altitude_fusion_en", altitude_fusion_en, false);
     nh.param<string>("common/altitude_topic", altitude_topic, "/distance_sensor");
+    nh.param<string>("common/altitude_disable_service_name", altitude_disable_service_name, "/disable_altitude_fusion");
     nh.param<bool>("common/altitude_use_known_at_start", altitude_use_known_at_start, false);
     nh.param<double>("common/altitude_known_at_start", altitude_known_at_start, 0.0);
     nh.param<double>("common/altitude_noise_std", altitude_noise_std, 0.08);
@@ -1061,11 +1093,13 @@ int main(int argc, char** argv)
     }
 
     p_pre->lidar_type = lidar_type;
+    altitude_runtime_enabled = altitude_fusion_en;
     cout<<"p_pre->lidar_type "<<p_pre->lidar_type<<endl;
     if (altitude_fusion_en)
     {
-        ROS_INFO("Altitude fusion enabled. topic=%s, sigma=%.3f m, timeout=%.2f s, max_residual=%.2f m",
-                 altitude_topic.c_str(), altitude_noise_std, altitude_timeout, altitude_max_residual);
+        ROS_INFO("Altitude fusion enabled. topic=%s, sigma=%.3f m, timeout=%.2f s, max_residual=%.2f m, disable_service=%s",
+                 altitude_topic.c_str(), altitude_noise_std, altitude_timeout, altitude_max_residual,
+                 altitude_disable_service_name.c_str());
     }
     
     path.header.stamp    = ros::Time::now();
@@ -1121,6 +1155,8 @@ int main(int argc, char** argv)
         nh.subscribe(lid_topic, 200000, standard_pcl_cbk);
     ros::Subscriber sub_imu = nh.subscribe(imu_topic, 200000, imu_cbk);
     ros::Subscriber sub_altitude;
+    ros::ServiceServer srv_disable_altitude =
+        nh.advertiseService(altitude_disable_service_name, disable_altitude_fusion_srv);
     if (altitude_fusion_en)
     {
         sub_altitude = nh.subscribe(altitude_topic, 200000, altitude_cbk);

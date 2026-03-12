@@ -3,6 +3,7 @@ common:
     imu_topic:  "/imu"
     altitude_fusion_en: false
     altitude_topic: "/distance_sensor"
+    altitude_disable_service_name: "/disable_altitude_fusion"
     altitude_use_known_at_start: false
     altitude_known_at_start: 0.0
     altitude_noise_std: 0.08

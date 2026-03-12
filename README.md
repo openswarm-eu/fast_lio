@@ -70,6 +70,7 @@
   common:
     altitude_fusion_en: false
     altitude_topic: "/distance_sensor"
+    altitude_disable_service_name: "/disable_altitude_fusion"
     altitude_use_known_at_start: false
     altitude_known_at_start: 0.0
     altitude_noise_std: 0.08
@@ -83,6 +84,7 @@
 
   - `altitude_noise_std` controls trust in the altitude sensor (lower means stronger correction).
   - `altitude_sensor_to_imu_z` is the vertical offset from sensor reading point to IMU origin (meters).
+  - Call `altitude_disable_service_name` (`std_srvs/Trigger`) to stop using altitude measurements at runtime.
   - This assumes mostly flat terrain under the drone.
 
 ## Related Works and Extended Application
